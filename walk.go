@@ -103,15 +103,44 @@ func (w *walker) releaseScratch() {
 	w.visited, w.pathMore = nil, nil
 }
 
-func (w *walker) push(s seg) {
+func (w *walker) pushField(name string) {
 	if w.depth < len(w.pathBuf) {
-		w.pathBuf[w.depth] = s
-	} else {
-		if w.pathMore == nil {
-			w.takeScratch()
-		}
-		w.pathMore = append(w.pathMore[:w.depth-len(w.pathBuf)], s)
+		s := &w.pathBuf[w.depth]
+		s.kind = segField
+		s.name = name
+		w.depth++
+		return
 	}
+	w.pushSlow(seg{kind: segField, name: name})
+}
+
+func (w *walker) pushIndex(index int) {
+	if w.depth < len(w.pathBuf) {
+		s := &w.pathBuf[w.depth]
+		s.kind = segIndex
+		s.index = index
+		w.depth++
+		return
+	}
+	w.pushSlow(seg{kind: segIndex, index: index})
+}
+
+func (w *walker) pushKey(key reflect.Value) {
+	if w.depth < len(w.pathBuf) {
+		s := &w.pathBuf[w.depth]
+		s.kind = segKey
+		s.key = key
+		w.depth++
+		return
+	}
+	w.pushSlow(seg{kind: segKey, key: key})
+}
+
+func (w *walker) pushSlow(s seg) {
+	if w.pathMore == nil {
+		w.takeScratch()
+	}
+	w.pathMore = append(w.pathMore[:w.depth-len(w.pathBuf)], s)
 	w.depth++
 }
 
@@ -300,10 +329,10 @@ func (w *walker) walkStruct(v reflect.Value) {
 	for i := range res.fields {
 		fp := &res.fields[i]
 		if !fp.embedded {
-			w.push(seg{kind: segField, name: fp.name})
+			w.pushField(fp.name)
 		}
 		w.skipHook = fp.embedded && (res.hook || skipHook)
-		w.value(v.Field(fp.index), fp.levels)
+		w.value(v.Field(fp.index), fp.levels, fp.unwrapper)
 		w.skipHook = false
 		if !fp.embedded {
 			w.pop()
@@ -401,32 +430,31 @@ func (w *walker) callHook(v reflect.Value, path []int) {
 
 // value applies lv to v: lv[0] to v itself and the rest, after dive, to its
 // elements. v is addressable: it is always reached through a pointer or a
-// temporary copy.
-func (w *walker) value(v reflect.Value, lv []level) {
+// temporary copy. unwrapper reports whether deref(v.Type()) implements
+// Unwrapper, precomputed by the caller from typeFlagsOf or fieldPlan.
+func (w *walker) value(v reflect.Value, lv []level, unwrapper bool) {
 	if w.nest >= w.n.maxDepth {
 		w.fail("", fmt.Errorf("%w: more than %d levels", ErrTooDeep, w.n.maxDepth))
 		return
 	}
 	w.nest++
-	w.valueAt(v, lv)
+	w.valueAt(v, lv, unwrapper)
 	w.nest--
 }
 
-func (w *walker) valueAt(v reflect.Value, lv []level) {
+func (w *walker) valueAt(v reflect.Value, lv []level, unwrapper bool) {
 	cur := firstLevel(lv)
 	if v.Kind() == reflect.Pointer {
-		w.pointer(v, lv)
+		w.pointer(v, lv, unwrapper)
 		return
 	}
 	skipDef := w.skipDef
 	w.skipDef = false
-	if v.CanAddr() {
+	if unwrapper && v.CanAddr() {
 		if a := v.Addr(); a.CanInterface() {
-			if u, ok := a.Interface().(Unwrapper); ok {
-				w.skipHook = false
-				w.unwrap(u, lv)
-				return
-			}
+			w.skipHook = false
+			w.unwrap(a.Interface().(Unwrapper), lv)
+			return
 		}
 	}
 	switch v.Kind() {
@@ -460,7 +488,7 @@ func (w *walker) valueAt(v reflect.Value, lv []level) {
 	}
 }
 
-func (w *walker) pointer(v reflect.Value, lv []level) {
+func (w *walker) pointer(v reflect.Value, lv []level, unwrapper bool) {
 	cur := firstLevel(lv)
 	if v.IsNil() {
 		if cur != nil && cur.hasDef && v.CanSet() {
@@ -483,7 +511,7 @@ func (w *walker) pointer(v reflect.Value, lv []level) {
 	}
 	before := w.changes
 	w.skipDef = cur != nil && cur.hasDef // a present pointer keeps its value
-	w.value(v.Elem(), lv)
+	w.value(v.Elem(), lv, unwrapper)
 	w.skipDef = false
 	w.changes = before
 	if cur != nil && cur.nilEmpty && v.CanSet() && isEmpty(v.Elem()) {
@@ -501,7 +529,11 @@ func (w *walker) str(v reflect.Value, cur *level, skipDef bool) {
 	s := orig
 	for i := range cur.ops {
 		o := &cur.ops[i]
-		r, err := o.fn(s)
+		if o.fn != nil {
+			s = o.fn(s)
+			continue
+		}
+		r, err := o.check(s)
 		if err != nil {
 			w.fail(o.name, err)
 			return
@@ -522,16 +554,18 @@ func (w *walker) elems(v reflect.Value, lv []level) {
 	if len(lv) > 1 {
 		next = lv[1:]
 	}
-	if next == nil && !w.n.mayContain(v.Type().Elem()) {
+	eflags := typeFlagsOf(v.Type().Elem())
+	if next == nil && eflags&flagMayContain == 0 {
 		return
 	}
 	if v.Kind() == reflect.Slice && v.Len() > 0 && w.markVisited(v, firstLevel(next)) {
 		return
 	}
+	elemUnwrap := eflags&flagBaseUnwrapper != 0
 	before := w.changes
 	for i := range v.Len() {
-		w.push(seg{kind: segIndex, index: i})
-		w.value(v.Index(i), next)
+		w.pushIndex(i)
+		w.value(v.Index(i), next, elemUnwrap)
 		w.pop()
 	}
 	if v.Kind() == reflect.Slice {
@@ -556,18 +590,20 @@ func (w *walker) mapValue(v reflect.Value, lv []level) {
 		next = lv[1:]
 	}
 	et := v.Type().Elem()
-	if next == nil && !w.n.mayContain(et) {
+	eflags := typeFlagsOf(et)
+	if next == nil && eflags&flagMayContain == 0 {
 		return
 	}
 	if w.markVisited(v, firstLevel(next)) {
 		return
 	}
+	elemUnwrap := eflags&flagBaseUnwrapper != 0
 	key := reflect.New(v.Type().Key()).Elem()
 	tmp := reflect.New(et).Elem()
 	// A hook counts as a change whether or not it wrote anything, so for
 	// elements that may hold one, the copy is compared with a snapshot.
 	var orig reflect.Value
-	if hasValueHook(et) {
+	if eflags&flagValueHook != 0 {
 		orig = reflect.New(et).Elem()
 	}
 	beforeMap := w.changes
@@ -580,8 +616,8 @@ func (w *walker) mapValue(v reflect.Value, lv []level) {
 			orig.Set(tmp)
 		}
 		before := w.changes
-		w.push(seg{kind: segKey, key: key})
-		w.value(tmp, next)
+		w.pushKey(key)
+		w.value(tmp, next, elemUnwrap)
 		switch {
 		case w.changes == before:
 			// Unchanged: no write, so values shared between goroutines
@@ -607,32 +643,6 @@ func sameBits(a, b reflect.Value) bool {
 		unsafe.Slice((*byte)(b.Addr().UnsafePointer()), n))
 }
 
-var valueHooks sync.Map // reflect.Type → bool
-
-// hasValueHook reports whether a value of type t holds, directly or in
-// struct fields and array elements, a struct with an AfterNormalize method
-// or an Unwrapper. Hooks behind pointers, slices and maps do not count:
-// they change shared memory, not the value itself.
-func hasValueHook(t reflect.Type) bool {
-	if r, ok := valueHooks.Load(t); ok {
-		return r.(bool)
-	}
-	has := implementsUnwrapper(t)
-	if !has {
-		switch t.Kind() {
-		case reflect.Struct:
-			has = reflect.PointerTo(t).Implements(afterNormalizerType)
-			for i := 0; i < t.NumField() && !has; i++ {
-				has = hasValueHook(t.Field(i).Type)
-			}
-		case reflect.Array:
-			has = hasValueHook(t.Elem())
-		}
-	}
-	valueHooks.Store(t, has)
-	return has
-}
-
 // mapKeys applies ops to every key of v, a map with string keys. On an error
 // or a collision the keys are left unchanged.
 func (w *walker) mapKeys(v reflect.Value, ops []op) {
@@ -649,10 +659,15 @@ func (w *walker) mapKeys(v reflect.Value, ops []op) {
 		s := k.String()
 		ns := s
 		for i := range ops {
-			r, err := ops[i].fn(ns)
+			o := &ops[i]
+			if o.fn != nil {
+				ns = o.fn(ns)
+				continue
+			}
+			r, err := o.check(ns)
 			if err != nil {
-				w.push(seg{kind: segKey, key: k})
-				w.fail(ops[i].name, err)
+				w.pushKey(k)
+				w.fail(o.name, err)
 				w.pop()
 				return
 			}
@@ -671,7 +686,8 @@ func (w *walker) mapKeys(v reflect.Value, ops []op) {
 	}
 	targets := make(map[string]bool, len(changes))
 	for _, c := range changes {
-		exists := v.MapIndex(reflect.ValueOf(c.new).Convert(kt)).IsValid()
+		k.SetString(c.new)
+		exists := v.MapIndex(k).IsValid()
 		if targets[c.new] || (exists && !moved[c.new]) {
 			w.fail(keysTag, fmt.Errorf("%w: %s", ErrKeyCollision, quoteKey(c.new)))
 			return
@@ -680,13 +696,16 @@ func (w *walker) mapKeys(v reflect.Value, ops []op) {
 	}
 	vals := make([]reflect.Value, len(changes))
 	for i, c := range changes {
-		vals[i] = v.MapIndex(reflect.ValueOf(c.old).Convert(kt))
+		k.SetString(c.old)
+		vals[i] = v.MapIndex(k)
 	}
 	for _, c := range changes {
-		v.SetMapIndex(reflect.ValueOf(c.old).Convert(kt), reflect.Value{})
+		k.SetString(c.old)
+		v.SetMapIndex(k, reflect.Value{})
 	}
 	for i, c := range changes {
-		v.SetMapIndex(reflect.ValueOf(c.new).Convert(kt), vals[i])
+		k.SetString(c.new)
+		v.SetMapIndex(k, vals[i])
 	}
 }
 
@@ -724,7 +743,7 @@ func (w *walker) unwrap(u Unwrapper, lv []level) {
 	if k := elem.Kind(); (k == reflect.Struct || k == reflect.Array || k == reflect.Pointer) && w.markVisited(tv, plan) {
 		return
 	}
-	w.value(elem, lv)
+	w.value(elem, lv, typeFlagsOf(elem.Type())&flagBaseUnwrapper != 0)
 }
 
 // isEmpty reports whether v, the target of a pointer, counts as empty for

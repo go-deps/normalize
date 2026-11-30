@@ -28,7 +28,7 @@ type Plugin interface {
 // there, registering the same name and form twice is an error. The zero
 // value is ready to use, so plugins can be tested on their own.
 type Registry struct {
-	plain map[string]CheckFunc
+	plain map[string]opFunc
 	param map[string]ParamFunc
 }
 
@@ -37,7 +37,7 @@ func (r *Registry) Register(name string, fn Func) error {
 	if fn == nil {
 		return fmt.Errorf("normalize: Register %q: nil Func", name)
 	}
-	return r.RegisterCheck(name, wrap(fn))
+	return r.registerPlain(name, opFunc{fn: fn})
 }
 
 // RegisterCheck adds an operation, used without an argument, that can reject
@@ -46,6 +46,10 @@ func (r *Registry) RegisterCheck(name string, fn CheckFunc) error {
 	if fn == nil {
 		return fmt.Errorf("normalize: Register %q: nil CheckFunc", name)
 	}
+	return r.registerPlain(name, opFunc{check: fn})
+}
+
+func (r *Registry) registerPlain(name string, of opFunc) error {
 	if err := checkName(name); err != nil {
 		return err
 	}
@@ -53,9 +57,9 @@ func (r *Registry) RegisterCheck(name string, fn CheckFunc) error {
 		return fmt.Errorf("normalize: Register %q: registered twice", name)
 	}
 	if r.plain == nil {
-		r.plain = map[string]CheckFunc{}
+		r.plain = map[string]opFunc{}
 	}
-	r.plain[name] = fn
+	r.plain[name] = of
 	return nil
 }
 

@@ -355,40 +355,71 @@ func truncate(s string, n int) string {
 	return s[:i]
 }
 
+type caseMode uint8
+
+const (
+	caseLower caseMode = iota
+	caseUpper
+	caseTitle
+	caseInitial
+	caseCamel
+)
+
 // caseStyle is an identifier style accepted by case: the separator between
 // words and how each word is written, given its position.
 type caseStyle struct {
-	sep   string
-	check func(i int, w string) bool
-	write func(b *strings.Builder, i int, w string)
+	sep  string
+	mode caseMode
 }
 
 var caseStyles = map[string]caseStyle{
-	"snake":    {"_", isLowerWord, writeLower},
-	"kebab":    {"-", isLowerWord, writeLower},
-	"dot":      {".", isLowerWord, writeLower},
-	"constant": {"_", isUpperWord, writeUpper},
-	"train":    {"-", isTitleWord, writeTitle},
-	"pascal":   {"", isInitialWord, writeInitial},
-	"camel": {
-		sep: "",
-		check: func(i int, w string) bool {
-			if i == 0 {
-				return isLowerWord(i, w)
-			}
-			return isInitialWord(i, w)
-		},
-		write: func(b *strings.Builder, i int, w string) {
-			if i == 0 {
-				writeLower(b, i, w)
-			} else {
-				writeInitial(b, i, w)
-			}
-		},
-	},
+	"snake":    {"_", caseLower},
+	"kebab":    {"-", caseLower},
+	"dot":      {".", caseLower},
+	"constant": {"_", caseUpper},
+	"train":    {"-", caseTitle},
+	"pascal":   {"", caseInitial},
+	"camel":    {"", caseCamel},
 }
 
-func isLowerWord(_ int, w string) bool {
+func (st caseStyle) check(i int, w string) bool {
+	switch st.mode {
+	case caseLower:
+		return isLowerWord(w)
+	case caseUpper:
+		return isUpperWord(w)
+	case caseTitle:
+		return isTitleWord(w)
+	case caseInitial:
+		return isInitialWord(w)
+	default: // caseCamel
+		if i == 0 {
+			return isLowerWord(w)
+		}
+		return isInitialWord(w)
+	}
+}
+
+func (st caseStyle) write(b *strings.Builder, i int, w string) {
+	switch st.mode {
+	case caseLower:
+		writeLower(b, w)
+	case caseUpper:
+		writeUpper(b, w)
+	case caseTitle:
+		writeTitle(b, w)
+	case caseInitial:
+		writeInitial(b, w)
+	default: // caseCamel
+		if i == 0 {
+			writeLower(b, w)
+		} else {
+			writeInitial(b, w)
+		}
+	}
+}
+
+func isLowerWord(w string) bool {
 	for _, r := range w {
 		if unicode.ToLower(r) != r {
 			return false
@@ -397,7 +428,7 @@ func isLowerWord(_ int, w string) bool {
 	return true
 }
 
-func isUpperWord(_ int, w string) bool {
+func isUpperWord(w string) bool {
 	for _, r := range w {
 		if unicode.ToUpper(r) != r {
 			return false
@@ -406,45 +437,45 @@ func isUpperWord(_ int, w string) bool {
 	return true
 }
 
-func isTitleWord(i int, w string) bool {
+func isTitleWord(w string) bool {
 	r, size := utf8.DecodeRuneInString(w)
-	return unicode.ToUpper(r) == r && isLowerWord(i, w[size:])
+	return unicode.ToUpper(r) == r && isLowerWord(w[size:])
 }
 
-func isInitialWord(i int, w string) bool {
+func isInitialWord(w string) bool {
 	if strings.ContainsFunc(w, unicode.IsLower) {
-		return isTitleWord(i, w)
+		return isTitleWord(w)
 	}
-	return isUpperWord(i, w)
+	return isUpperWord(w)
 }
 
-func writeLower(b *strings.Builder, _ int, w string) {
+func writeLower(b *strings.Builder, w string) {
 	for _, r := range w {
 		b.WriteRune(unicode.ToLower(r))
 	}
 }
 
-func writeUpper(b *strings.Builder, _ int, w string) {
+func writeUpper(b *strings.Builder, w string) {
 	for _, r := range w {
 		b.WriteRune(unicode.ToUpper(r))
 	}
 }
 
-func writeTitle(b *strings.Builder, i int, w string) {
+func writeTitle(b *strings.Builder, w string) {
 	r, size := utf8.DecodeRuneInString(w)
 	b.WriteRune(unicode.ToUpper(r))
-	writeLower(b, i, w[size:])
+	writeLower(b, w[size:])
 }
 
 // writeInitial title-cases a word for camel and pascal but keeps a word with
 // no lower case letters, such as ID or HTTP, in upper case. Without
 // separators "AB" could be one word or two, so lower-casing it would not
 // survive a second pass.
-func writeInitial(b *strings.Builder, i int, w string) {
+func writeInitial(b *strings.Builder, w string) {
 	if strings.ContainsFunc(w, unicode.IsLower) {
-		writeTitle(b, i, w)
+		writeTitle(b, w)
 	} else {
-		writeUpper(b, i, w)
+		writeUpper(b, w)
 	}
 }
 
@@ -477,11 +508,8 @@ const maxCasePasses = 4
 
 func (st caseStyle) matches(s string) bool {
 	pos := 0
-	ok := true
-	eachWord(s, func(i int, w string) {
-		if !ok {
-			return
-		}
+	sc := newWordScanner(s)
+	for i, w, ok := sc.next(); ok; i, w, ok = sc.next() {
 		sepLen := 0
 		if i > 0 {
 			sepLen = len(st.sep)
@@ -489,12 +517,11 @@ func (st caseStyle) matches(s string) bool {
 		if (i > 0 && !strings.HasPrefix(s[pos:], st.sep)) ||
 			!strings.HasPrefix(s[pos+sepLen:], w) ||
 			!st.check(i, w) {
-			ok = false
-			return
+			return false
 		}
 		pos += sepLen + len(w)
-	})
-	return ok && pos == len(s)
+	}
+	return pos == len(s)
 }
 
 func (st caseStyle) apply(s string) string {
@@ -503,59 +530,80 @@ func (st caseStyle) apply(s string) string {
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	eachWord(s, func(i int, w string) {
+	sc := newWordScanner(s)
+	for i, w, ok := sc.next(); ok; i, w, ok = sc.next() {
 		if i > 0 {
 			b.WriteString(st.sep)
 		}
 		st.write(&b, i, w)
-	})
+	}
 	return b.String()
 }
 
-// eachWord calls fn with each word of s, in order, for case. Any character
-// other than a letter, digit or mark separates words. If s has lower case
-// letters, changes of case separate words too: a lower case letter or digit
-// followed by an upper case letter ("prepTime", "v2Api"), and the last upper
-// case letter of a run followed by a lower case one ("HTTPServer" splits
-// into "HTTP" and "Server"). Text without lower case letters, such as
-// IN_PROGRESS, has no case boundaries. Words are substrings of s, so
-// splitting does not allocate.
-func eachWord(s string, fn func(i int, w string)) {
-	byCase := strings.ContainsFunc(s, unicode.IsLower)
-	n := 0
-	emit := func(w string) {
-		fn(n, w)
-		n++
-	}
+// wordScanner yields each word of s, in order, for case. Any character other
+// than a letter, digit or mark separates words. If s has lower case letters,
+// changes of case separate words too: a lower case letter or digit followed
+// by an upper case letter ("prepTime", "v2Api"), and the last upper case
+// letter of a run followed by a lower case one ("HTTPServer" splits into
+// "HTTP" and "Server"). Text without lower case letters, such as IN_PROGRESS,
+// has no case boundaries. Words are substrings of s, so splitting does not
+// allocate.
+type wordScanner struct {
+	s      string
+	byCase bool
+	pos    int
+	index  int
+}
+
+func newWordScanner(s string) wordScanner {
+	return wordScanner{s: s, byCase: strings.ContainsFunc(s, unicode.IsLower)}
+}
+
+func (sc *wordScanner) next() (int, string, bool) {
+	s := sc.s
 	start := -1               // byte offset of the current word, or -1
 	var prev, prev2 rune      // the two runes before r within the word
 	prevAt, prev2At := -1, -1 // their byte offsets
-	for i, r := range s {
+	for i := sc.pos; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
 		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) {
 			if start >= 0 {
-				emit(s[start:i])
-				start = -1
+				idx := sc.index
+				sc.index++
+				sc.pos = i + size
+				return idx, s[start:i], true
 			}
+			i += size
 			continue
 		}
 		if start < 0 {
 			start, prev, prevAt, prev2At = i, r, i, -1
+			i += size
 			continue
 		}
-		if byCase {
+		if sc.byCase {
 			switch {
 			case unicode.IsUpper(r) && (unicode.IsLower(prev) || unicode.IsDigit(prev)):
-				emit(s[start:i])
-				start = i
+				idx := sc.index
+				sc.index++
+				sc.pos = i
+				return idx, s[start:i], true
 			case unicode.IsLower(r) && unicode.IsUpper(prev) && prev2At >= start && unicode.IsUpper(prev2):
-				emit(s[start:prevAt])
-				start = prevAt
+				idx := sc.index
+				sc.index++
+				sc.pos = prevAt
+				return idx, s[start:prevAt], true
 			}
 		}
 		prev2, prev2At = prev, prevAt
 		prev, prevAt = r, i
+		i += size
 	}
+	sc.pos = len(s)
 	if start >= 0 {
-		emit(s[start:])
+		idx := sc.index
+		sc.index++
+		return idx, s[start:], true
 	}
+	return 0, "", false
 }
