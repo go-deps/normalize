@@ -11,8 +11,9 @@ type valueKey struct {
 }
 
 type valuePlan struct {
-	levels []level
-	err    error
+	levels    []level
+	unwrapper bool
+	err       error
 }
 
 // Var normalizes the value ptr points to, in place, as if it were a struct
@@ -40,7 +41,7 @@ func (n *Normalizer) Var(ptr any, tag string) error {
 		return vp.err
 	}
 	w := walker{n: n}
-	w.value(v.Elem(), vp.levels)
+	w.value(v.Elem(), vp.levels, vp.unwrapper)
 	return w.result()
 }
 
@@ -71,6 +72,8 @@ func (n *Normalizer) valuePlan(t reflect.Type, tag string) valuePlan {
 	}
 	if err != nil {
 		vp = valuePlan{err: err}
+	} else {
+		vp.unwrapper = typeFlagsOf(t)&flagBaseUnwrapper != 0
 	}
 	n.values.Store(key, vp)
 	return vp
@@ -98,8 +101,9 @@ func ApplyWith[T any](n *Normalizer, v T, tag string) (T, error) {
 // compiled, even if the [Normalizer] is changed later; the tags of structs
 // inside T are read by the Normalizer, as for [Normalizer.Struct].
 type Rule[T any] struct {
-	n      *Normalizer
-	levels []level
+	n         *Normalizer
+	levels    []level
+	unwrapper bool
 }
 
 // Compile parses tag for values of type T with the built-in operations and
@@ -115,7 +119,7 @@ func CompileWith[T any](n *Normalizer, tag string) (*Rule[T], error) {
 	if vp.err != nil {
 		return nil, vp.err
 	}
-	return &Rule[T]{n: n, levels: vp.levels}, nil
+	return &Rule[T]{n: n, levels: vp.levels, unwrapper: vp.unwrapper}, nil
 }
 
 // MustCompile is like [Compile] but panics with the error, a *[TagError], if
@@ -147,6 +151,6 @@ func (r *Rule[T]) Var(ptr *T) error {
 		return ErrInvalidArgument
 	}
 	w := walker{n: r.n}
-	w.value(reflect.ValueOf(ptr).Elem(), r.levels)
+	w.value(reflect.ValueOf(ptr).Elem(), r.levels, r.unwrapper)
 	return w.result()
 }

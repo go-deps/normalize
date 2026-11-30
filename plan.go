@@ -7,12 +7,15 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"sync"
 )
 
 // op is a resolved operation together with the tag element that named it.
+// Exactly one of fn and check is non-nil.
 type op struct {
-	name string
-	fn   CheckFunc
+	name  string
+	fn    Func
+	check CheckFunc
 }
 
 // level holds what applies at one depth of a field: level 0 is the field
@@ -33,11 +36,12 @@ func (l *level) empty() bool {
 
 // fieldPlan is the parsed tag of one field.
 type fieldPlan struct {
-	index    int
-	name     string
-	levels   []level // nil for an untagged field
-	traverse bool    // the field's type may contain something to normalize
-	embedded bool
+	index     int
+	name      string
+	levels    []level // nil for an untagged field
+	traverse  bool    // the field's type may contain something to normalize
+	embedded  bool
+	unwrapper bool // deref(field type) implements Unwrapper
 }
 
 type planResult struct {
@@ -248,7 +252,9 @@ func (n *Normalizer) parseField(owner reflect.Type, sf reflect.StructField, tag 
 		}
 		fp.levels = levels
 	}
-	fp.traverse = n.mayContain(sf.Type)
+	tf := typeFlagsOf(sf.Type)
+	fp.traverse = tf&flagMayContain != 0
+	fp.unwrapper = tf&flagBaseUnwrapper != 0
 	return fp, nil
 }
 
@@ -342,11 +348,11 @@ func (n *Normalizer) resolve(el element) (op, error) {
 		if fn == nil {
 			return op{}, fmt.Errorf("%w: %s: nil operation", ErrMalformedTag, el.raw)
 		}
-		return op{name: el.raw, fn: fn}, nil
+		return op{name: el.raw, check: fn}, nil
 	case el.hasArg && hasPlain:
 		return op{}, fmt.Errorf("%w: %q takes no argument", ErrMalformedTag, el.name)
 	case !el.hasArg && hasPlain:
-		return op{name: el.raw, fn: plain}, nil
+		return op{name: el.raw, fn: plain.fn, check: plain.check}, nil
 	case !el.hasArg && hasParam:
 		return op{}, fmt.Errorf("%w: %q needs an argument, as in %s=value", ErrMalformedTag, el.name, el.name)
 	}
@@ -393,7 +399,7 @@ func (n *Normalizer) checkLevels(t reflect.Type, levels []level) error {
 			return fmt.Errorf("%w: %s", ErrUnsupportedField, t)
 		}
 		if last {
-			if i > 0 && lv.empty() && base.Kind() != reflect.String && !n.mayContain(base) {
+			if i > 0 && lv.empty() && base.Kind() != reflect.String && typeFlagsOf(base)&flagMayContain == 0 {
 				return fmt.Errorf("%w: dive on %s with nothing to apply", ErrUnsupportedField, levelParent(t))
 			}
 			return nil
@@ -478,15 +484,58 @@ func (n *Normalizer) checkNested(t reflect.Type, st *buildState, seen map[reflec
 	return complete, nil
 }
 
-// mayContain reports whether a value of type t can hold a struct or a
-// wrapper, which must be walked even without a tag.
-func (n *Normalizer) mayContain(t reflect.Type) bool {
-	if r, ok := n.contains.Load(t); ok {
-		return r.(bool)
+// typeFlags caches immutable, Normalizer-independent properties of a
+// reflect.Type so walking does not repeat reflection interface checks.
+type typeFlags uint8
+
+const (
+	flagMayContain    typeFlags = 1 << iota // can hold a struct or Unwrapper
+	flagBaseUnwrapper                       // deref(T) implements Unwrapper
+	flagValueHook                           // T directly holds an AfterNormalizer or Unwrapper
+)
+
+var typeCache sync.Map // reflect.Type -> typeFlags
+
+func typeFlagsOf(t reflect.Type) typeFlags {
+	if r, ok := typeCache.Load(t); ok {
+		return r.(typeFlags)
 	}
-	r := mayContain(t, map[reflect.Type]bool{})
-	n.contains.Store(t, r)
-	return r
+	var flags typeFlags
+	if mayContain(t, map[reflect.Type]bool{}) {
+		flags |= flagMayContain
+	}
+	if implementsUnwrapper(deref(t)) {
+		flags |= flagBaseUnwrapper
+	}
+	if hasValueHook(t) {
+		flags |= flagValueHook
+	}
+	typeCache.Store(t, flags)
+	return flags
+}
+
+// hasValueHook reports whether a value of type t holds, directly or in
+// struct fields and array elements, a struct with an AfterNormalize method
+// or an Unwrapper. Hooks behind pointers, slices and maps do not count:
+// they change shared memory, not the value itself.
+func hasValueHook(t reflect.Type) bool {
+	if implementsUnwrapper(t) {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.Struct:
+		if reflect.PointerTo(t).Implements(afterNormalizerType) {
+			return true
+		}
+		for i := range t.NumField() {
+			if typeFlagsOf(t.Field(i).Type)&flagValueHook != 0 {
+				return true
+			}
+		}
+	case reflect.Array:
+		return typeFlagsOf(t.Elem())&flagValueHook != 0
+	}
+	return false
 }
 
 func mayContain(t reflect.Type, seen map[reflect.Type]bool) bool {

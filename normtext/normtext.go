@@ -215,11 +215,18 @@ func precisParam(arg string) (normalize.CheckFunc, error) {
 // decomposition does not reach past them, and kept around a removed mark, two
 // of them could join into a valid rune.
 func unaccent(s string) string {
-	if isASCII(s) || utf8.ValidString(s) && norm.NFD.QuickSpanString(s) == len(s) &&
+	if isASCII(s) {
+		return s
+	}
+	valid := utf8.ValidString(s)
+	if valid && norm.NFD.QuickSpanString(s) == len(s) &&
 		!strings.ContainsFunc(s, isMn) && norm.NFC.QuickSpanString(s) == len(s) {
 		return s
 	}
-	d := norm.NFD.String(strings.ToValidUTF8(s, ""))
+	if !valid {
+		s = strings.ToValidUTF8(s, "")
+	}
+	d := norm.NFD.String(s)
 	var b strings.Builder
 	b.Grow(len(d))
 	for _, r := range d {
