@@ -1,6 +1,7 @@
 package normalize
 
 import (
+	"fmt"
 	"reflect"
 )
 
@@ -53,9 +54,13 @@ func (n *Normalizer) valuePlan(t reflect.Type, tag string) valuePlan {
 	var vp valuePlan
 	var err error
 	if tag != "" {
-		vp.levels, err = n.parseLevels(tag)
-		if err == nil {
-			err = n.checkLevels(t, vp.levels)
+		if tag == skipTag {
+			err = fmt.Errorf("%w: %q is only valid on struct fields", ErrMalformedTag, skipTag)
+		} else {
+			vp.levels, err = n.parseLevels(tag)
+			if err == nil {
+				err = n.checkLevels(t, vp.levels)
+			}
 		}
 		if err != nil {
 			err = &TagError{Type: t, Tag: tag, Err: err}

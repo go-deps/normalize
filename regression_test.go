@@ -510,3 +510,178 @@ func TestCaseCleanDoesNotAllocate(t *testing.T) {
 		t.Errorf("case= on clean input: %v allocations", allocs)
 	}
 }
+
+type nonStructHook int
+
+func (h *nonStructHook) AfterNormalize() error {
+	*h++
+	return nil
+}
+
+func TestEmbeddedNonStructHook(t *testing.T) {
+	type outer struct {
+		*nonStructHook
+		S string `normalize:"trim"`
+	}
+	in := outer{S: " s "}
+	if err := normalize.Struct(&in); err != nil || in.S != "s" {
+		t.Fatalf("nil embedded non-struct hook: %q %v", in.S, err)
+	}
+
+	var count nonStructHook
+	set := outer{nonStructHook: &count, S: " s "}
+	if err := normalize.Struct(&set); err != nil || set.S != "s" || count != 1 {
+		t.Fatalf("non-nil embedded non-struct hook: count=%d S=%q err=%v", count, set.S, err)
+	}
+
+	slice := []outer{{nonStructHook: &count}, {nonStructHook: &count}}
+	count = 0
+	if err := normalize.Var(&slice, ""); err != nil || count != 1 {
+		t.Fatalf("shared embedded non-struct hook: count=%d err=%v", count, err)
+	}
+}
+
+func TestCyclicEmbeddedInterfaceHook(t *testing.T) {
+	self := &ifaceOuter{S: " s "}
+	self.AfterNormalizer = self
+	if err := normalize.Struct(self); err != nil || self.S != "s" {
+		t.Fatalf("self-referential embedded interface: %q %v", self.S, err)
+	}
+
+	a := &ifaceOuter{S: " a "}
+	b := &ifaceOuter{S: " b "}
+	a.AfterNormalizer = b
+	b.AfterNormalizer = a
+	if err := normalize.Struct(a); err != nil || a.S != "a" {
+		t.Fatalf("mutually cyclic embedded interfaces: %q %v", a.S, err)
+	}
+
+	// Cycle longer than the inline hop buffer (8) exercises the map overflow path.
+	ring := make([]*ifaceOuter, 10)
+	for i := range ring {
+		ring[i] = &ifaceOuter{S: " r "}
+	}
+	for i := range len(ring) - 1 {
+		ring[i].AfterNormalizer = ring[i+1]
+	}
+	ring[len(ring)-1].AfterNormalizer = ring[8]
+	if err := normalize.Struct(ring[0]); err != nil || ring[0].S != "r" {
+		t.Fatalf("10-node cyclic embedded interfaces: %q %v", ring[0].S, err)
+	}
+
+	// Long non-cyclic chain beyond maxDepth reports ErrTooDeep instead of recursing forever.
+	head := &ifaceOuter{S: " h "}
+	cur := head
+	for range 12 {
+		next := &ifaceOuter{}
+		cur.AfterNormalizer = next
+		cur = next
+	}
+	cur.AfterNormalizer = &Recipe{Title: " Soup "}
+	if err := normalize.New(normalize.WithMaxDepth(5)).Struct(head); !errors.Is(err, normalize.ErrTooDeep) {
+		t.Fatalf("deep embedded interface chain: got %v, want ErrTooDeep", err)
+	}
+
+	// Field at offset 0 shares the struct address with a different type and must not be mistaken for a cycle.
+	calls := 0
+	type offsetZero struct {
+		R Recipe
+		normalize.AfterNormalizer
+	}
+	oz := &offsetZero{R: Recipe{Title: " Soup ", calls: &calls}}
+	oz.AfterNormalizer = &oz.R
+	if err := normalize.Struct(oz); err != nil || calls != 1 {
+		t.Fatalf("offset-0 distinct type in embedded interface: calls=%d err=%v", calls, err)
+	}
+}
+
+var sharedCleanHookElem cleanElem
+
+type nonStructUnwrapper int
+
+func (*nonStructUnwrapper) NormalizeTarget() any { return &sharedCleanHookElem }
+
+func TestSharedMapWithNonStructUnwrapperIsOnlyRead(t *testing.T) {
+	shared := map[string]nonStructUnwrapper{"a": 1, "b": 2}
+	sharedArr := map[string][1]nonStructUnwrapper{"a": {1}}
+	type holder struct {
+		M map[string]nonStructUnwrapper
+		A map[string][1]nonStructUnwrapper
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 200 {
+				h := holder{M: shared, A: sharedArr}
+				if err := normalize.Struct(&h); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestMapKeyCollisionTruncatesLongKey(t *testing.T) {
+	big := strings.Repeat("k", 1<<20)
+	m := map[string]string{" " + big: "1", big: "2"}
+	err := normalize.Var(&m, "keys(trim)")
+	if !errors.Is(err, normalize.ErrKeyCollision) {
+		t.Fatalf("got %v, want ErrKeyCollision", err)
+	}
+	if size := len(err.Error()); size > 256 {
+		t.Errorf("ErrKeyCollision message too long: %d bytes", size)
+	}
+	if !strings.Contains(err.Error(), "…") {
+		t.Errorf("ErrKeyCollision message not truncated: %q", err.Error())
+	}
+}
+
+func TestSharedMapKeysNormalizedOnce(t *testing.T) {
+	shared := map[string]string{"A": "1", "a": "2"}
+	type holder struct {
+		M map[string]string `normalize:"keys(trim,lower)"`
+	}
+	in := []holder{{M: shared}, {M: shared}, {M: shared}}
+	err := normalize.Var(&in, "")
+	if !errors.Is(err, normalize.ErrKeyCollision) {
+		t.Fatalf("got %v, want ErrKeyCollision", err)
+	}
+	if _, ok := err.(*normalize.FieldError); !ok { //nolint:errorlint // must report a single error, not joined duplicates
+		t.Errorf("got %T (%v), want a single *FieldError", err, err)
+	}
+
+	// Zero-size map values (sets) must also be guarded by markVisitedKeys.
+	set := map[string]struct{}{"A": {}, "a": {}}
+	type setHolder struct {
+		S map[string]struct{} `normalize:"keys(trim,lower)"`
+	}
+	inSet := []setHolder{{S: set}, {S: set}}
+	err = normalize.Var(&inSet, "")
+	if _, ok := err.(*normalize.FieldError); !ok { //nolint:errorlint // must report a single error
+		t.Errorf("shared set map: got %T (%v), want a single *FieldError", err, err)
+	}
+
+	// Nested self-referential map with keys at two levels must still apply both levels.
+	type nestedMap map[string]nestedMap
+	nm := nestedMap{}
+	nm[" A "] = nm
+	if err := normalize.Var(&nm, "keys(trim),dive,keys(lower)"); err != nil {
+		t.Fatalf("nested map keys at two levels: %v", err)
+	}
+	if _, ok := nm["a"]; !ok {
+		t.Errorf("expected inner keys(lower) to run: %v", nm)
+	}
+}
+
+func TestSkipTagInVarHasClearMessage(t *testing.T) {
+	s := " a "
+	err := normalize.Var(&s, "-")
+	if !errors.Is(err, normalize.ErrMalformedTag) {
+		t.Fatalf("got %v, want ErrMalformedTag", err)
+	}
+	if !strings.Contains(err.Error(), "struct fields") {
+		t.Errorf("got %q, want message mentioning struct fields", err.Error())
+	}
+}

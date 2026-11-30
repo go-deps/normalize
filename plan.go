@@ -168,10 +168,9 @@ func hookPath(t reflect.Type) []int {
 					if sf.Type.Implements(afterNormalizerType) {
 						found = append(found, path)
 					}
-				case base.Kind() != reflect.Struct:
 				case declaresHook(base):
 					found = append(found, path)
-				case !seen[base]:
+				case base.Kind() == reflect.Struct && !seen[base]:
 					seen[base] = true
 					next = append(next, candidate{t: base, path: path})
 				}

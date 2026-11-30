@@ -149,12 +149,7 @@ func (w *walker) pathString() string {
 		case segKey:
 			b.WriteByte('[')
 			if s.key.Kind() == reflect.String {
-				k, cut := cutAt(s.key.String(), maxPathKey)
-				q := strconv.Quote(k)
-				if cut {
-					q = q[:len(q)-1] + `…"`
-				}
-				b.WriteString(q)
+				b.WriteString(quoteKey(s.key.String()))
 			} else {
 				k, cut := cutAt(fmt.Sprint(s.key), maxPathKey)
 				b.WriteString(k)
@@ -187,6 +182,17 @@ func cutAt(s string, n int) (string, bool) {
 		n--
 	}
 	return s[:n], true
+}
+
+// quoteKey formats a string map key for error messages, truncating keys longer
+// than maxPathKey so large inputs cannot amplify error text.
+func quoteKey(s string) string {
+	k, cut := cutAt(s, maxPathKey)
+	q := strconv.Quote(k)
+	if cut {
+		q = q[:len(q)-1] + `…"`
+	}
+	return q
 }
 
 func (w *walker) fail(op string, err error) {
@@ -229,16 +235,27 @@ func (w *walker) isVisited(key visit) bool {
 
 // markVisited records v, a non-nil pointer or a non-empty slice or map, as
 // walked with plan, and reports whether it was seen before with the same
-// plan. Values of zero size are not recorded: they all share one address
-// and cannot form a cycle.
+// plan. Non-map values of zero element size are not recorded: they all share
+// one address and cannot form a cycle.
 func (w *walker) markVisited(v reflect.Value, plan *level) (seen bool) {
-	if v.Type().Elem().Size() == 0 {
+	if v.Kind() != reflect.Map && v.Type().Elem().Size() == 0 {
 		return false
 	}
 	key := visit{addr: v.Pointer(), typ: v.Type(), plan: plan}
 	if v.Kind() == reflect.Slice {
 		key.len = v.Len()
 	}
+	return w.recordVisit(key)
+}
+
+// markVisitedKeys records that the keys of map v were normalized with plan.
+// Using len=-1 keeps key visits disjoint from value visits (len=0) for the
+// same map and plan.
+func (w *walker) markVisitedKeys(v reflect.Value, plan *level) bool {
+	return w.recordVisit(visit{addr: v.Pointer(), typ: v.Type(), len: -1, plan: plan})
+}
+
+func (w *walker) recordVisit(key visit) bool {
 	if w.isVisited(key) {
 		return true
 	}
@@ -299,12 +316,23 @@ func (w *walker) walkStruct(v reflect.Value) {
 
 // callHook calls AfterNormalize on v. It is not called when the method is
 // promoted through a nil embedded pointer or interface on path, which would
-// make it run with a nil receiver, or when v was reached through an
-// unexported embedded field, as such a value cannot be used as an interface.
+// make it run with a nil receiver, when the embedded interface chain cycles,
+// or when v was reached through an unexported embedded field, as such a value
+// cannot be used as an interface.
 func (w *walker) callHook(v reflect.Value, path []int) {
 	if !v.CanAddr() {
 		return
 	}
+	type hopKey struct {
+		addr uintptr
+		typ  reflect.Type
+	}
+	var (
+		seenInline [8]hopKey
+		nSeen      int
+		seenMore   map[hopKey]struct{}
+		hops       int
+	)
 	f := v
 	for len(path) > 0 {
 		for _, i := range path {
@@ -318,9 +346,36 @@ func (w *walker) callHook(v reflect.Value, path []int) {
 		}
 		path = nil
 		if f.Kind() == reflect.Interface {
-			f = f.Elem()
-			if f.Kind() == reflect.Pointer && f.IsNil() {
+			hops++
+			if w.nest+hops >= w.n.maxDepth {
+				w.fail("AfterNormalize", fmt.Errorf("%w: more than %d levels", ErrTooDeep, w.n.maxDepth))
 				return
+			}
+			if hops == 1 {
+				seenInline[0] = hopKey{addr: v.Addr().Pointer(), typ: v.Addr().Type()}
+				nSeen = 1
+			}
+			f = f.Elem()
+			if f.Kind() == reflect.Pointer {
+				if f.IsNil() {
+					return
+				}
+				hk := hopKey{addr: f.Pointer(), typ: f.Type()}
+				if slices.Contains(seenInline[:nSeen], hk) {
+					return
+				}
+				if _, dup := seenMore[hk]; dup {
+					return
+				}
+				if nSeen < len(seenInline) {
+					seenInline[nSeen] = hk
+					nSeen++
+				} else {
+					if seenMore == nil {
+						seenMore = make(map[hopKey]struct{})
+					}
+					seenMore[hk] = struct{}{}
+				}
 			}
 			if base := deref(f.Type()); base.Kind() == reflect.Struct {
 				path = w.n.plan(base).hookPath
@@ -328,10 +383,10 @@ func (w *walker) callHook(v reflect.Value, path []int) {
 		}
 	}
 	recv := f
-	if recv.Kind() == reflect.Struct && recv.CanAddr() {
+	if recv.Kind() != reflect.Pointer && recv.CanAddr() {
 		recv = recv.Addr()
 	}
-	if recv.Kind() == reflect.Pointer && recv.Elem().Kind() == reflect.Struct && w.markVisited(recv, &hookVisited) {
+	if recv.Kind() == reflect.Pointer && w.markVisited(recv, &hookVisited) {
 		return
 	}
 	a := v.Addr()
@@ -493,7 +548,7 @@ func (w *walker) mapValue(v reflect.Value, lv []level) {
 		}
 		return
 	}
-	if cur != nil && len(cur.keyOps) > 0 {
+	if cur != nil && len(cur.keyOps) > 0 && !w.markVisitedKeys(v, cur) {
 		w.mapKeys(v, cur.keyOps)
 	}
 	var next []level
@@ -562,15 +617,17 @@ func hasValueHook(t reflect.Type) bool {
 	if r, ok := valueHooks.Load(t); ok {
 		return r.(bool)
 	}
-	var has bool
-	switch t.Kind() {
-	case reflect.Struct:
-		has = reflect.PointerTo(t).Implements(afterNormalizerType) || implementsUnwrapper(t)
-		for i := 0; i < t.NumField() && !has; i++ {
-			has = hasValueHook(t.Field(i).Type)
+	has := implementsUnwrapper(t)
+	if !has {
+		switch t.Kind() {
+		case reflect.Struct:
+			has = reflect.PointerTo(t).Implements(afterNormalizerType)
+			for i := 0; i < t.NumField() && !has; i++ {
+				has = hasValueHook(t.Field(i).Type)
+			}
+		case reflect.Array:
+			has = hasValueHook(t.Elem())
 		}
-	case reflect.Array:
-		has = hasValueHook(t.Elem())
 	}
 	valueHooks.Store(t, has)
 	return has
@@ -616,7 +673,7 @@ func (w *walker) mapKeys(v reflect.Value, ops []op) {
 	for _, c := range changes {
 		exists := v.MapIndex(reflect.ValueOf(c.new).Convert(kt)).IsValid()
 		if targets[c.new] || (exists && !moved[c.new]) {
-			w.fail(keysTag, fmt.Errorf("%w: %q", ErrKeyCollision, c.new))
+			w.fail(keysTag, fmt.Errorf("%w: %s", ErrKeyCollision, quoteKey(c.new)))
 			return
 		}
 		targets[c.new] = true
