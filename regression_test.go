@@ -685,3 +685,22 @@ func TestSkipTagInVarHasClearMessage(t *testing.T) {
 		t.Errorf("got %q, want message mentioning struct fields", err.Error())
 	}
 }
+
+func TestDeepIndexAndKeyPathOverflow(t *testing.T) {
+	type deep struct {
+		Next *deep
+		S    []map[string]string `normalize:"dive,dive,noadmin"`
+	}
+	head := &deep{}
+	cur := head
+	for range 9 {
+		cur.Next = &deep{}
+		cur = cur.Next
+	}
+	cur.S = []map[string]string{{"k": "admin"}}
+	err := newChecked(t).Struct(head)
+	var fe *normalize.FieldError
+	if !errors.As(err, &fe) || !strings.HasSuffix(fe.Path, `.S[0]["k"]`) {
+		t.Fatalf("got %v, want path ending in .S[0][\"k\"]", err)
+	}
+}

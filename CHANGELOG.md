@@ -12,6 +12,50 @@ tagged first.
 
 ## [Unreleased]
 
+### Changed
+
+**`github.com/go-deps/normalize/normtext`**
+
+- Update `golang.org/x/text` from v0.42.0 to v0.44.0.
+- `unaccent`: reuse the UTF-8 validation result instead of calling
+  `strings.ToValidUTF8` on already-valid input.
+
+## [0.1.2] - 2026-11-30
+
+### Fixed
+
+**`github.com/go-deps/normalize` v0.1.2**
+
+- `AfterNormalizer`: recognize promoted hooks declared on embedded non-struct
+  types in `hookPath` so nil embedded pointers are skipped rather than
+  panicking, and visit shared non-struct pointer receivers once.
+- `AfterNormalizer`: detect cycles and enforce `maxDepth` when resolving
+  promoted hooks through embedded interfaces, preventing infinite loops on
+  self-referential or mutually cyclic embedded interfaces.
+- `Unwrapper`: check `implementsUnwrapper` for all non-interface types in
+  `hasValueHook` so shared clean maps holding non-struct `Unwrapper` values
+  are only read under concurrent access.
+- `keys(...)`: truncate colliding keys to `maxPathKey` in `ErrKeyCollision`
+  to prevent memory amplification on large keys, and guard `mapKeys` with
+  `markVisitedKeys` (including maps with zero-size elements) so shared maps
+  are normalized once.
+- `Var`, `Apply`, `Compile`: report that `"-"` is only valid on struct fields
+  instead of `"-" must be the whole tag`.
+
+### Changed
+
+**`github.com/go-deps/normalize` v0.1.2**
+
+- Consolidate immutable `reflect.Type` metadata (`mayContain`,
+  `implementsUnwrapper`, `hasValueHook`) into a single `typeFlags` cache and
+  propagate `unwrapper` flags through `fieldPlan`, `valuePlan`, `Rule` and
+  container walkers, eliminating per-value `reflect.Value.Addr` lookups.
+- Split `walker.push` into typed inlineable helpers (`pushField`,
+  `pushIndex`, `pushKey`, `pushSlow`), store infallible `Func` directly in
+  `op`, reuse the reflect key buffer in `mapKeys`, and replace the `eachWord`
+  callback in `case=` with `wordScanner` and `caseMode` so `strings.Builder`
+  stays on the stack.
+
 ## [0.1.1] - 2026-10-22
 
 ### Fixed
@@ -88,7 +132,8 @@ tagged first.
   `WithMaxDepth` and `WithMaxErrors` and reported with `ErrTooDeep` and
   `ErrTooManyErrors`.
 
-[Unreleased]: https://github.com/go-deps/normalize/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/go-deps/normalize/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/go-deps/normalize/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/go-deps/normalize/compare/v0.1.0...v0.1.1
 [normtext/0.1.0]: https://github.com/go-deps/normalize/releases/tag/normtext/v0.1.0
 [0.1.0]: https://github.com/go-deps/normalize/releases/tag/v0.1.0

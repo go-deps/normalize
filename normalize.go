@@ -155,6 +155,13 @@ func WithMaxErrors(count int) Option {
 	}
 }
 
+// opFunc is an operation implementation: either an infallible Func or a
+// CheckFunc that can reject its input. Exactly one field is non-nil.
+type opFunc struct {
+	fn    Func
+	check CheckFunc
+}
+
 // Normalizer holds a set of operations and a per-type cache of parsed tags.
 // It is safe for concurrent use. The zero value is not usable: its methods
 // return [ErrInvalidArgument]. Create one with New.
@@ -164,14 +171,13 @@ type Normalizer struct {
 	maxDepth  int
 	maxErrors int
 
-	mu       sync.Mutex // guards plain, param, owners, plugins and plan building
-	plain    map[string]CheckFunc
-	param    map[string]ParamFunc
-	owners   map[string]string // operation form ("name" or "name=") -> who added it; built-ins have none
-	plugins  map[string]Plugin
-	cache    sync.Map // reflect.Type -> *planResult
-	values   sync.Map // valueKey -> valuePlan, for Var, Apply and Rule
-	contains sync.Map // reflect.Type -> bool, see mayContain
+	mu      sync.Mutex // guards plain, param, owners, plugins and plan building
+	plain   map[string]opFunc
+	param   map[string]ParamFunc
+	owners  map[string]string // operation form ("name" or "name=") -> who added it; built-ins have none
+	plugins map[string]Plugin
+	cache   sync.Map // reflect.Type -> *planResult
+	values  sync.Map // valueKey -> valuePlan, for Var, Apply and Rule
 }
 
 // New returns a Normalizer with the built-in operations registered.
@@ -180,13 +186,13 @@ func New(opts ...Option) *Normalizer {
 		tagNames:  defaultTagNames,
 		maxDepth:  defaultMaxDepth,
 		maxErrors: defaultMaxErrors,
-		plain:     make(map[string]CheckFunc, len(builtinPlain)),
+		plain:     make(map[string]opFunc, len(builtinPlain)),
 		param:     make(map[string]ParamFunc, len(builtinParam)),
 		owners:    map[string]string{},
 		plugins:   map[string]Plugin{},
 	}
 	for name, fn := range builtinPlain {
-		n.plain[name] = wrap(fn)
+		n.plain[name] = opFunc{fn: fn}
 	}
 	for name, fn := range builtinParam {
 		n.param[name] = fn
@@ -223,7 +229,7 @@ func (n *Normalizer) Register(name string, fn Func) error {
 	if fn == nil {
 		return fmt.Errorf("normalize: Register %q: nil Func", name)
 	}
-	return n.RegisterCheck(name, wrap(fn))
+	return n.registerPlain(name, opFunc{fn: fn})
 }
 
 // RegisterCheck is like Register for an operation that can reject its input.
@@ -231,6 +237,10 @@ func (n *Normalizer) RegisterCheck(name string, fn CheckFunc) error {
 	if fn == nil {
 		return fmt.Errorf("normalize: Register %q: nil CheckFunc", name)
 	}
+	return n.registerPlain(name, opFunc{check: fn})
+}
+
+func (n *Normalizer) registerPlain(name string, of opFunc) error {
 	if err := checkName(name); err != nil {
 		return err
 	}
@@ -239,7 +249,7 @@ func (n *Normalizer) RegisterCheck(name string, fn CheckFunc) error {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.plain[name] = fn
+	n.plain[name] = of
 	n.owners[name] = registeredOwner
 	n.clearCaches()
 	return nil
