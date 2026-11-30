@@ -12,13 +12,16 @@ tagged first.
 
 ## [Unreleased]
 
+## [normtext/0.1.1] - 2026-11-30
+
 ### Changed
 
-**`github.com/go-deps/normalize/normtext`**
+**`github.com/go-deps/normalize/normtext` v0.1.1**
 
 - Update `golang.org/x/text` from v0.42.0 to v0.44.0.
 - `unaccent`: reuse the UTF-8 validation result instead of calling
   `strings.ToValidUTF8` on already-valid input.
+- Requires `github.com/go-deps/normalize` v0.1.2.
 
 ## [0.1.2] - 2026-11-30
 
@@ -132,7 +135,8 @@ tagged first.
   `WithMaxDepth` and `WithMaxErrors` and reported with `ErrTooDeep` and
   `ErrTooManyErrors`.
 
-[Unreleased]: https://github.com/go-deps/normalize/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/go-deps/normalize/compare/normtext/v0.1.1...HEAD
+[normtext/0.1.1]: https://github.com/go-deps/normalize/compare/normtext/v0.1.0...normtext/v0.1.1
 [0.1.2]: https://github.com/go-deps/normalize/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/go-deps/normalize/compare/v0.1.0...v0.1.1
 [normtext/0.1.0]: https://github.com/go-deps/normalize/releases/tag/normtext/v0.1.0
